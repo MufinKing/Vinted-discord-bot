@@ -6,9 +6,9 @@
 
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { notify } from "./discord.mjs";
+import { notify, ping } from "./discord.mjs";
 import { evaluate } from "./score.mjs";
 
 const { GMAIL_USER, GMAIL_APP_PASSWORD, ALERT_FROM = "leboncoin", POLL_SECONDS = "120" } = process.env;
@@ -72,19 +72,31 @@ export function parseAlert(html) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const saveState = (state) => writeFile(STATE_FILE, JSON.stringify(state));
+// Écriture atomique (fichier temporaire puis rename) et sérialisée : les boucles mail et Vinted sauvegardent en parallèle
+let saving = Promise.resolve();
+const saveState = (state) =>
+  (saving = saving.catch(() => {}).then(async () => {
+    await writeFile(`${STATE_FILE}.tmp`, JSON.stringify(state));
+    await rename(`${STATE_FILE}.tmp`, STATE_FILE);
+  }));
 
 async function loadState() {
+  let text;
   try {
-    return JSON.parse(await readFile(STATE_FILE, "utf8"));
-  } catch {
-    return { lastUid: 0, seen: [], vinted: {} };
+    text = await readFile(STATE_FILE, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") return { lastUid: 0, seen: [], vinted: {} }; // premier lancement
+    throw e;
   }
+  return JSON.parse(text); // un state.json corrompu arrête le bot au lieu de tout réinitialiser en silence
 }
 
 // Traitement commun à toutes les sources : scoring, notification Discord, journal
-// ad = { title, price, url, id?, brand?, city?, size?, delivery?, image?, detail? } ; meta = { from, date }
+// ad = { title, price, url, id?, brand?, city?, size?, delivery?, image?, condition? } ; meta = { from, date }
+const counts = { read: 0, alerts: 0 }; // pour le signe de vie quotidien
+
 export async function handleAd(ad, meta, state) {
+  counts.read++;
   const r = evaluate({ title: ad.title, price: ad.price, brand: ad.brand });
   const noDelivery = ad.delivery === false && process.env.REQUIRE_DELIVERY !== "0"; // sans voiture : livraison obligatoire
   const key = ad.id ?? `${ad.title}|${ad.price}`.toLowerCase();
@@ -93,10 +105,10 @@ export async function handleAd(ad, meta, state) {
 
   let notified = false;
   if (r?.ok && !noDelivery && !state.seen.includes(key)) {
-    const note = [`${r.label}${r.qty !== 1 ? ` x${r.qty}` : ""}`, r.high ? `revente ${r.resale}–${r.high} €` : `revente ${r.resale} €`, `coût d'achat tout compris ≈ ${r.cost} €`, ad.detail].filter(Boolean).join(" | ");
-    await notify({ title: ad.title, url: ad.url, price: ad.price, resale: r.resale, net: r.net, note, image: ad.image, city: ad.city });
+    await notify({ ad, r, source: /vinted/i.test(meta.from) ? "Vinted" : /leboncoin/i.test(meta.from) ? "Leboncoin" : "Alerte mail" });
     state.seen = [...state.seen, key].slice(-2000);
     notified = true;
+    counts.alerts++;
     await sleep(1000);
   }
   const row = [new Date().toISOString(), meta.date?.toISOString(), meta.from, ad.title, ad.price, r?.label, r?.qty, r?.net, r?.ok ?? false, notified, ad.url, ad.brand, ad.size, ad.city, ad.delivery];
@@ -116,9 +128,10 @@ async function pollMail(state) {
   try {
     const senders = ALERT_FROM.split(",").map((s) => s.trim()).filter(Boolean);
     const who = senders.length > 1 ? { or: senders.map((from) => ({ from })) } : { from: senders[0] };
-    const found = await client.search({ since: new Date(Date.now() - 864e5), ...who }, { uid: true });
-
-    // Normal : seulement les mails plus récents que le dernier traité. --dry/--dump : tout (24 h).
+    // Normal : mails plus récents que le dernier traité, sur 3 jours (rattrape un arrêt d'un week-end ; au-delà, annonces périmées).
+    // Premier lancement, --dry, --dump : dernières 24 h.
+    const days = DRY || DUMP || !state.lastUid ? 1 : Number(process.env.MAIL_CATCHUP_DAYS ?? 3);
+    const found = (await client.search({ since: new Date(Date.now() - days * 864e5), ...who }, { uid: true })) || [];
     const uids = (DRY || DUMP ? found : found.filter((u) => u > state.lastUid)).sort((a, b) => a - b);
 
     for (const uid of uids) {
@@ -173,8 +186,19 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   state.vinted ??= {};
   if (!DRY && !DUMP) await writeFile(LOG_FILE, LOG_HEADER, { flag: "wx" }).catch(() => {});
 
+  // Signe de vie : un message au démarrage puis chaque jour. Plus de message = bot arrêté.
+  const alive = (text) => ping(text).catch((e) => console.error("[discord] signe de vie :", e.message));
+  const stopped = (src) => (e) => (console.error(`[${src}] arrêt :`, e.message), alive(`⚠️ Source ${src} arrêtée : ${e.message}`));
+  if (!DRY && !DUMP) {
+    await alive(`Bot démarré (sources : ${[useMail && "mail", useVinted && "vinted"].filter(Boolean).join(", ")})`);
+    setInterval(() => {
+      alive(`Toujours en vie : ${counts.read} annonces lues, ${counts.alerts} alertes sur les dernières 24 h`);
+      counts.read = counts.alerts = 0;
+    }, 864e5);
+  }
+
   const tasks = [];
-  if (useMail) tasks.push(mailLoop(state).catch((e) => console.error("[mail] arrêt :", e.message)));
+  if (useMail) tasks.push(mailLoop(state).catch(stopped("mail")));
   if (useVinted) {
     const { runVinted } = await import("./vinted.mjs");
     tasks.push(
@@ -183,8 +207,9 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
         dry: DRY,
         save: () => saveState(state),
         handle: (ad, meta) => handleAd(ad, meta, state),
-      }).catch((e) => console.error("[vinted] arrêt :", e.message)),
+      }).catch(stopped("vinted")),
     );
   }
   await Promise.all(tasks);
+  if (!DRY && !DUMP) process.exit(1); // toutes les sources arrêtées : quitter pour que launchd relance (et couper le signe de vie)
 }

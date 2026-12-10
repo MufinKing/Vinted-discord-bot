@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Lance le bot au démarrage de la session et le relance s'il plante.
+     Adapter les chemins (CHEMIN/VERS, et `which node` pour node), puis installer :
+     cp botdeal.example.plist ~/Library/LaunchAgents/botdeal.plist && launchctl load ~/Library/LaunchAgents/botdeal.plist
+     Arrêter :     launchctl unload ~/Library/LaunchAgents/botdeal.plist
+     Journal :     tail -f bot.log -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>botdeal</string>
+  <key>WorkingDirectory</key><string>/CHEMIN/VERS/Vinted-discord-bot</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>--env-file=.env</string>
+    <string>index.mjs</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/CHEMIN/VERS/Vinted-discord-bot/bot.log</string>
+  <key>StandardErrorPath</key><string>/CHEMIN/VERS/Vinted-discord-bot/bot.log</string>
+</dict>
+</plist>

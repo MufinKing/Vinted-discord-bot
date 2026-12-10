@@ -3,7 +3,7 @@
 // ponytail: fréquence basse + pause en cas d'erreur (403/429) ; ni proxy ni navigateur furtif volontairement.
 
 import { readFile } from "node:fs/promises";
-import { VintedClient, opGetNewItems } from "@googlarz/vinted-client";
+import { VintedClient, opGetNewItems, resolveBrandIds } from "@googlarz/vinted-client";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -12,10 +12,18 @@ export async function pollSearch({ client, search, state, handle, dry = false, f
   const key = `${country}:${search.query}`;
   const cursor = state.vinted[key];
 
+  // "brand" dans vinted-searches.json : filtre côté Vinted sur la marque saisie par le vendeur (moins de bruit, moins de requêtes)
+  if (search.brand && !search.brandIds) {
+    const { ids, unresolved } = await resolveBrandIds(client, [search.brand], country);
+    if (unresolved.length || !ids.length) throw new Error(`marque Vinted introuvable : ${search.brand}`);
+    search.brandIds = ids;
+  }
+
   const r = await fetchNew(client, {
     query: search.query,
     country,
     priceMax: search.priceMax,
+    brandIds: search.brandIds,
     afterId: dry ? undefined : cursor,
   });
 
@@ -39,7 +47,7 @@ export async function pollSearch({ client, search, state, handle, dry = false, f
         image: i.photoUrl,
         price,
         url: i.url,
-        detail: ["Vinted", i.size && `taille ${i.size}`, i.condition].filter(Boolean).join(" · "),
+        condition: i.condition,
       },
       { from: `vinted ${key}`, date: new Date() },
     );

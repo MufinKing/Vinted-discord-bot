@@ -1,8 +1,13 @@
 # Secrets et configuration personnelle : ne jamais publier
 .env
 vinted-searches.json
+botdeal.plist
 # Données générées par le programme
 state.json
+state.json.tmp
 log.csv
+log-*.csv
+bot.log
 sample.html
 node_modules/
+.DS_Store
